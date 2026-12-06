@@ -5,7 +5,7 @@ use relay_proto::hex;
 use secp256k1::{schnorr, Keypair};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -79,8 +79,16 @@ extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
+/// A port nothing listens on. The socket that finds it is bound and never
+/// listening: a child that another test's thread spawns meanwhile holds a copy
+/// of it until its exec (Linux), and a listening copy took the readiness probe
+/// and the first client_connect, then reset them when it closed. SO_REUSEADDR
+/// lets the relay bind while such a copy is still open.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.set_reuseaddr(true).unwrap();
+    s.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    s.local_addr().unwrap().port()
 }
 
 struct Signer(Keypair);
@@ -1825,5 +1833,194 @@ async fn top_shows_each_address_and_what_it_asked_for() {
     assert_eq!((st["reqs_refused_wraps"].as_u64(), st["events_refused_kind"].as_u64()), (Some(1), Some(1)), "{st}");
     drop(scraper);
     relay.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `heavy` keeps a REQ that sent a lot and the burst it made, with who asked
+/// and the request's shape (never a key); /stats counts both.
+#[tokio::test]
+async fn heavy_keeps_a_big_answer_and_its_burst() {
+    let dir = std::env::temp_dir().join(format!("relay-e2e-heavy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let port = free_port();
+    let relay = start_forwarded(dir.clone(), port, "");
+    let me = Signer::new(72);
+
+    // 50 events of 60 KB: 3 MB, more than a heavy answer's 2 MB, and in well
+    // under a second, more than a burst's 2 MB/s.
+    let (_, _, ws) = raw_upgrade(relay.addr, "X-Forwarded-For: 203.0.113.30\r\nUser-Agent: writer/1\r\n").await;
+    let mut writer = ws.unwrap();
+    let body = "x".repeat(60_000);
+    for i in 0..50 {
+        writer.send(json!(["EVENT", me.event(now() - i, 30078, json!([["d", format!("big{i}")]]), &body)])).await;
+        let ok = writer.next_of(&["OK"]).await;
+        assert_eq!(ok[2], true, "{ok}");
+    }
+    let (_, _, ws) = raw_upgrade(relay.addr, "X-Forwarded-For: 203.0.113.31\r\nUser-Agent: reader/3\r\n").await;
+    let mut reader = ws.unwrap();
+    reader.send(json!(["REQ", "all", {"kinds": [30078], "authors": [me.pk()], "limit": 100}])).await;
+    assert_eq!(reader.next_of(&["EOSE"]).await[0], "EOSE");
+    // Closing ends the burst, whether or not its reactor has looked yet.
+    drop(reader);
+
+    let t = Instant::now();
+    let out = loop {
+        let out = run_ok(&dir, &["heavy", "--by", "bytes"]);
+        if out.contains(" burst ") && out.contains(" REQ ") {
+            break out;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "{out}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let row = |what: &str| out.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what} in\n{out}")).to_string();
+    let (req, burst) = (row(" REQ "), row(" burst "));
+    assert!(req.contains("203.0.113.31") && req.contains(" reactor ") && req.contains("50 ev"), "{req}");
+    assert!(req.contains("reader/3") && req.contains("kinds 30078 · authors×1 · limit 100") && !req.contains(&me.pk()), "{req}");
+    assert!(burst.contains("203.0.113.31") && burst.contains("1 REQ") && burst.contains("reader/3"), "{burst}");
+    assert!(!out.contains("203.0.113.30"), "the writer took little out:\n{out}");
+    assert!(out.lines().next().unwrap().starts_with("last 60 min: 1 REQ, 0 COUNT, 0 NEG-OPEN heavy"), "{out}");
+    run_refused(&dir, &["heavy", "--by", "nope"], "--by is one of");
+
+    let st = stats(&relay).await;
+    assert_eq!((st["requests_heavy"].as_u64(), st["bursts"].as_u64()), (Some(1), Some(1)), "{st}");
+    drop(writer);
+    relay.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Reconciles the set `held` against what the relay holds for `filter`, as
+/// Vector's client does. The ids only the client has, those only the relay
+/// has, and any message for another id that came meanwhile.
+async fn reconcile<S: AsyncRead + AsyncWrite + Unpin>(c: &mut ClientConn<S>, sub: &str, filter: &Value, held: &[(u64, [u8; 32])]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<Value>) {
+    use negentropy::{Id, Negentropy, NegentropyStorageVector};
+    let mut st = NegentropyStorageVector::with_capacity(held.len());
+    for (t, id) in held {
+        st.insert(*t, Id::from_byte_array(*id)).unwrap();
+    }
+    st.seal().unwrap();
+    let mut neg = Negentropy::owned(st, 60_000).unwrap();
+    let init = neg.initiate().unwrap();
+    send(c, json!(["NEG-OPEN", sub, filter, hex::encode_string(&init)])).await;
+    let (mut have, mut need, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    loop {
+        let m = recv(c).await;
+        if m[1] != sub {
+            others.push(m);
+            continue;
+        }
+        assert_eq!(m[0], "NEG-MSG", "{m}");
+        let bytes = hex::decode_any_case(m[2].as_str().unwrap().as_bytes()).unwrap();
+        match neg.reconcile_with_ids(&bytes, &mut have, &mut need).unwrap() {
+            Some(next) => send(c, json!(["NEG-MSG", sub, hex::encode_string(&next)])).await,
+            None => break,
+        }
+    }
+    send(c, json!(["NEG-CLOSE", sub])).await;
+    let ids = |v: Vec<negentropy::Id>| {
+        let mut v: Vec<[u8; 32]> = v.iter().map(|i| *i.as_bytes()).collect();
+        v.sort_unstable();
+        v
+    };
+    (ids(have), ids(need), others)
+}
+
+/// A trusted peer's pass reconciles windows of 100 000 to 500 000 records,
+/// which held every other connection on a reactor while the set was built.
+/// Sets that size are built by the query workers and reconcile exactly; one
+/// closed, or written to, before its answer comes gets no answer; and every
+/// set's records go back to the budget.
+#[tokio::test]
+async fn peer_sized_reconciles_are_built_off_the_reactors() {
+    let dir = std::env::temp_dir().join(format!("relay-e2e-neg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let port = free_port();
+    let secret = "e2e-peer-secret-0123456789abcdef";
+    let sections = format!("[policy]\nkinds = \"all\"\n[[peer]]\nname = \"twin\"\nsecret = \"{secret}\"\nips = [\"127.0.0.1\"]\n");
+    relay_stop_quietly(start_forwarded(dir.clone(), port, &sections));
+    // 160 000 events, one a second, every tenth a gift wrap: loaded unsigned.
+    const T: u64 = 1_700_000_000;
+    let id = |b: u8, n: u64| {
+        let mut v = [b; 32];
+        v[..8].copy_from_slice(&n.to_le_bytes());
+        v
+    };
+    let to = hex::encode_string(&id(0xB1, 0));
+    let mut lines = String::new();
+    for n in 0..160_000u64 {
+        let (kind, tags) = if n % 10 == 0 { (1059, format!(r#"[["p","{to}"]]"#)) } else { (1, "[]".to_string()) };
+        lines.push_str(&format!(
+            r#"{{"id":"{}","pubkey":"{}","created_at":{},"kind":{kind},"tags":{tags},"content":"n","sig":"{}"}}"#,
+            hex::encode_string(&id(0xEE, n)),
+            hex::encode_string(&id(0xC0, n % 500)),
+            T + n,
+            "00".repeat(64)
+        ));
+        lines.push('\n');
+    }
+    let file = dir.join("events.jsonl");
+    std::fs::write(&file, lines).unwrap();
+    run_ok(&dir, &["import", "--no-verify", file.to_str().unwrap()]);
+    let relay = start_forwarded(dir.clone(), port, &sections);
+    let host = relay.addr.to_string();
+
+    // A window as a peer's pass asks for it: 150 000 records, 15 000 of them wraps.
+    let window = json!({"since": T + 5_000, "until": T + 154_999});
+    let in_window = (5_000..155_000u64).map(|n| (n, (T + n, id(0xEE, n))));
+    let first = {
+        use negentropy::{Negentropy, NegentropyStorageVector};
+        let mut st = NegentropyStorageVector::new();
+        st.seal().unwrap();
+        hex::encode_string(&Negentropy::owned(st, 60_000).unwrap().initiate().unwrap())
+    };
+    let mut c = client_connect(relay.addr, &host, "/").await.unwrap();
+    // Closed before the answer; written to before the answer: neither is answered later.
+    send(&mut c, json!(["NEG-OPEN", "x", window, first])).await;
+    send(&mut c, json!(["NEG-CLOSE", "x"])).await;
+    send(&mut c, json!(["NEG-OPEN", "z", window, first])).await;
+    send(&mut c, json!(["NEG-MSG", "z", first])).await;
+    assert_eq!(recv(&mut c).await, json!(["NEG-ERR", "z", "closed: NEG-MSG before the answer to its NEG-OPEN"]));
+    // A mailbox is answered on the spot, ahead of the big ones.
+    send(&mut c, json!(["NEG-OPEN", "small", {"kinds": [1059], "#p": [to], "until": T + 9_999}, first])).await;
+    let m = recv(&mut c).await;
+    assert_eq!((m[0].as_str(), m[1].as_str()), (Some("NEG-MSG"), Some("small")), "{m}");
+    send(&mut c, json!(["NEG-CLOSE", "small"])).await;
+    // A client's broad window leaves the wraps out, built on a worker as on a reactor.
+    let plain: Vec<(u64, [u8; 32])> = in_window.clone().filter(|(n, _)| n % 10 != 0).map(|(_, item)| item).collect();
+    let (have, need, others) = reconcile(&mut c, "plain", &window, &plain).await;
+    assert_eq!((have.len(), need.len()), (0, 0));
+    assert!(others.is_empty(), "nothing for x or z: {others:?}");
+
+    // The peer holds 90% of the window and five records the relay has not seen.
+    let mut p = client_connect(relay.addr, &host, &format!("/peer/{secret}")).await.unwrap();
+    let mut held: Vec<(u64, [u8; 32])> = in_window.clone().filter(|(n, _)| n % 10 != 3).map(|(_, item)| item).collect();
+    let extra: Vec<[u8; 32]> = (0..5).map(|n| id(0xAB, n)).collect();
+    held.extend(extra.iter().enumerate().map(|(i, x)| (T + 6_000 + i as u64, *x)));
+    let (have, need, _) = reconcile(&mut p, "pass", &window, &held).await;
+    let mut missing: Vec<[u8; 32]> = in_window.filter(|(n, _)| n % 10 == 3).map(|(_, (_, x))| x).collect();
+    missing.sort_unstable();
+    assert_eq!(have, extra);
+    assert_eq!(need.len(), 15_000);
+    assert!(need == missing, "exactly the records the peer lacks");
+
+    // Whether a set is slow enough to be kept as heavy depends on the machine
+    // (a 150 000-record pass alone took under 25 ms on the build box): any
+    // NEG-OPEN kept is a worker's, with its records and its shape.
+    let out = run_ok(&dir, &["heavy", "--by", "events"]);
+    for row in out.lines().filter(|l| l.split_whitespace().nth(2) == Some("NEG-OPEN")) {
+        assert!(row.contains(" worker ") && row.contains("000 rec") && row.contains("any kind · since · until"), "{out}");
+    }
+
+    let t = Instant::now();
+    loop {
+        let st = stats(&relay).await;
+        assert_eq!(st["negs_offloaded"].as_u64(), Some(4), "x, z, plain and the pass; not the mailbox: {st}");
+        if st["neg_items_held"] == 0 {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "every set gives its records back: {st}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop((c, p));
+    let dir = relay.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
